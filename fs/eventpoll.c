@@ -2245,6 +2245,68 @@ SYSCALL_DEFINE6(epoll_pwait, int, epfd, struct epoll_event __user *, events,
 	return error;
 }
 
+/* epoll_pwait2 uses a 64-bit timespec on both native and compat ABIs. */
+struct epoll_timespec64 {
+	s64 tv_sec;
+	s64 tv_nsec;
+};
+
+static int epoll_pwait2_timeout(const struct epoll_timespec64 __user *timeout,
+				int *milliseconds)
+{
+	struct epoll_timespec64 ts;
+	u64 ms;
+
+	if (!timeout) {
+		*milliseconds = -1;
+		return 0;
+	}
+	if (copy_from_user(&ts, timeout, sizeof(ts)))
+		return -EFAULT;
+	if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= NSEC_PER_SEC)
+		return -EINVAL;
+
+	if (ts.tv_sec >= INT_MAX / MSEC_PER_SEC) {
+		*milliseconds = INT_MAX;
+		return 0;
+	}
+	ms = ts.tv_sec * MSEC_PER_SEC;
+	ms += DIV_ROUND_UP_ULL(ts.tv_nsec, NSEC_PER_MSEC);
+	*milliseconds = min_t(u64, ms, INT_MAX);
+	return 0;
+}
+
+SYSCALL_DEFINE6(epoll_pwait2, int, epfd, struct epoll_event __user *, events,
+		int, maxevents, const struct epoll_timespec64 __user *, timeout,
+		const sigset_t __user *, sigmask, size_t, sigsetsize)
+{
+	int error, milliseconds;
+	sigset_t ksigmask, sigsaved;
+
+	error = epoll_pwait2_timeout(timeout, &milliseconds);
+	if (error)
+		return error;
+	if (sigmask) {
+		if (sigsetsize != sizeof(sigset_t))
+			return -EINVAL;
+		if (copy_from_user(&ksigmask, sigmask, sizeof(ksigmask)))
+			return -EFAULT;
+		sigsaved = current->blocked;
+		set_current_blocked(&ksigmask);
+	}
+
+	error = sys_epoll_wait(epfd, events, maxevents, milliseconds);
+	if (sigmask) {
+		if (error == -EINTR) {
+			memcpy(&current->saved_sigmask, &sigsaved, sizeof(sigsaved));
+			set_restore_sigmask();
+		} else {
+			set_current_blocked(&sigsaved);
+		}
+	}
+	return error;
+}
+
 #ifdef CONFIG_COMPAT
 COMPAT_SYSCALL_DEFINE6(epoll_pwait, int, epfd,
 			struct epoll_event __user *, events,
@@ -2288,6 +2350,42 @@ COMPAT_SYSCALL_DEFINE6(epoll_pwait, int, epfd,
 	}
 
 	return err;
+}
+
+COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
+			struct epoll_event __user *, events,
+			int, maxevents,
+			const struct epoll_timespec64 __user *, timeout,
+			const compat_sigset_t __user *, sigmask,
+			compat_size_t, sigsetsize)
+{
+	int error, milliseconds;
+	compat_sigset_t csigmask;
+	sigset_t ksigmask, sigsaved;
+
+	error = epoll_pwait2_timeout(timeout, &milliseconds);
+	if (error)
+		return error;
+	if (sigmask) {
+		if (sigsetsize != sizeof(compat_sigset_t))
+			return -EINVAL;
+		if (copy_from_user(&csigmask, sigmask, sizeof(csigmask)))
+			return -EFAULT;
+		sigset_from_compat(&ksigmask, &csigmask);
+		sigsaved = current->blocked;
+		set_current_blocked(&ksigmask);
+	}
+
+	error = sys_epoll_wait(epfd, events, maxevents, milliseconds);
+	if (sigmask) {
+		if (error == -EINTR) {
+			memcpy(&current->saved_sigmask, &sigsaved, sizeof(sigsaved));
+			set_restore_sigmask();
+		} else {
+			set_current_blocked(&sigsaved);
+		}
+	}
+	return error;
 }
 #endif
 
