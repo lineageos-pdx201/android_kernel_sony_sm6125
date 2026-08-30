@@ -231,4 +231,7 @@ struct uffdio_zeropage {
 	__s64 zeropage;
 };
 
+/* Create a userfaultfd that handles only user-mode page faults. */
+#define UFFD_USER_MODE_ONLY 1
+
 #endif /* _LINUX_USERFAULTFD_H */
