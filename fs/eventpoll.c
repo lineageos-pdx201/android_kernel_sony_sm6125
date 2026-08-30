@@ -1724,15 +1724,25 @@ static int ep_send_events(struct eventpoll *ep,
 	return ep_scan_ready_list(ep, ep_send_events_proc, &esed, 0, false);
 }
 
-static inline struct timespec64 ep_set_mstimeout(long ms)
+static inline struct timespec64 *ep_set_mstimeout(struct timespec64 *to,
+						  long ms)
 {
 	struct timespec64 now, ts = {
 		.tv_sec = ms / MSEC_PER_SEC,
 		.tv_nsec = NSEC_PER_MSEC * (ms % MSEC_PER_SEC),
 	};
 
+	if (ms < 0)
+		return NULL;
+	if (!ms) {
+		to->tv_sec = 0;
+		to->tv_nsec = 0;
+		return to;
+	}
+
 	ktime_get_ts64(&now);
-	return timespec64_add_safe(now, ts);
+	*to = timespec64_add_safe(now, ts);
+	return to;
 }
 
 /**
@@ -1743,17 +1753,16 @@ static inline struct timespec64 ep_set_mstimeout(long ms)
  * @events: Pointer to the userspace buffer where the ready events should be
  *          stored.
  * @maxevents: Size (in terms of number of events) of the caller event buffer.
- * @timeout: Maximum timeout for the ready events fetch operation, in
- *           milliseconds. If the @timeout is zero, the function will not block,
- *           while if the @timeout is less than zero, the function will block
- *           until at least one event has been retrieved (or an error
- *           occurred).
+ * @timeout: Absolute timeout for the ready events fetch operation. If
+ *           @timeout is NULL, the function will block until at least one event
+ *           has been retrieved (or an error occurred). A zero timeout makes
+ *           the operation non-blocking.
  *
  * Returns: Returns the number of ready events which have been fetched, or an
  *          error code, in case of error.
  */
 static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
-		   int maxevents, long timeout)
+		   int maxevents, struct timespec64 *timeout)
 {
 	int res = 0, eavail, timed_out = 0;
 	unsigned long flags;
@@ -1761,13 +1770,11 @@ static int ep_poll(struct eventpoll *ep, struct epoll_event __user *events,
 	wait_queue_entry_t wait;
 	ktime_t expires, *to = NULL;
 
-	if (timeout > 0) {
-		struct timespec64 end_time = ep_set_mstimeout(timeout);
-
-		slack = select_estimate_accuracy(&end_time);
+	if (timeout && (timeout->tv_sec || timeout->tv_nsec)) {
+		slack = select_estimate_accuracy(timeout);
 		to = &expires;
-		*to = timespec64_to_ktime(end_time);
-	} else if (timeout == 0) {
+		*to = timespec64_to_ktime(*timeout);
+	} else if (timeout) {
 		/*
 		 * Avoid the unnecessary trip to the wait queue loop, if the
 		 * caller specified a non blocking operation.
@@ -2159,8 +2166,8 @@ error_return:
  * Implement the event wait interface for the eventpoll file. It is the kernel
  * part of the user space epoll_wait(2).
  */
-SYSCALL_DEFINE4(epoll_wait, int, epfd, struct epoll_event __user *, events,
-		int, maxevents, int, timeout)
+static int do_epoll_wait(int epfd, struct epoll_event __user *events,
+			 int maxevents, struct timespec64 *timeout)
 {
 	int error;
 	struct fd f;
@@ -2199,6 +2206,15 @@ SYSCALL_DEFINE4(epoll_wait, int, epfd, struct epoll_event __user *, events,
 error_fput:
 	fdput(f);
 	return error;
+}
+
+SYSCALL_DEFINE4(epoll_wait, int, epfd, struct epoll_event __user *, events,
+		int, maxevents, int, timeout)
+{
+	struct timespec64 to;
+
+	return do_epoll_wait(epfd, events, maxevents,
+			     ep_set_mstimeout(&to, timeout));
 }
 
 /*
@@ -2252,40 +2268,30 @@ struct epoll_timespec64 {
 };
 
 static int epoll_pwait2_timeout(const struct epoll_timespec64 __user *timeout,
-				int *milliseconds)
+				struct timespec64 *to)
 {
 	struct epoll_timespec64 ts;
-	u64 ms;
 
-	if (!timeout) {
-		*milliseconds = -1;
-		return 0;
-	}
 	if (copy_from_user(&ts, timeout, sizeof(ts)))
 		return -EFAULT;
-	if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= NSEC_PER_SEC)
-		return -EINVAL;
 
-	if (ts.tv_sec >= INT_MAX / MSEC_PER_SEC) {
-		*milliseconds = INT_MAX;
-		return 0;
-	}
-	ms = ts.tv_sec * MSEC_PER_SEC;
-	ms += DIV_ROUND_UP_ULL(ts.tv_nsec, NSEC_PER_MSEC);
-	*milliseconds = min_t(u64, ms, INT_MAX);
-	return 0;
+	return poll_select_set_timeout(to, ts.tv_sec, ts.tv_nsec);
 }
 
 SYSCALL_DEFINE6(epoll_pwait2, int, epfd, struct epoll_event __user *, events,
 		int, maxevents, const struct epoll_timespec64 __user *, timeout,
 		const sigset_t __user *, sigmask, size_t, sigsetsize)
 {
-	int error, milliseconds;
+	int error;
+	struct timespec64 to, *to_ptr = NULL;
 	sigset_t ksigmask, sigsaved;
 
-	error = epoll_pwait2_timeout(timeout, &milliseconds);
-	if (error)
-		return error;
+	if (timeout) {
+		error = epoll_pwait2_timeout(timeout, &to);
+		if (error)
+			return error;
+		to_ptr = &to;
+	}
 	if (sigmask) {
 		if (sigsetsize != sizeof(sigset_t))
 			return -EINVAL;
@@ -2295,7 +2301,7 @@ SYSCALL_DEFINE6(epoll_pwait2, int, epfd, struct epoll_event __user *, events,
 		set_current_blocked(&ksigmask);
 	}
 
-	error = sys_epoll_wait(epfd, events, maxevents, milliseconds);
+	error = do_epoll_wait(epfd, events, maxevents, to_ptr);
 	if (sigmask) {
 		if (error == -EINTR) {
 			memcpy(&current->saved_sigmask, &sigsaved, sizeof(sigsaved));
@@ -2359,13 +2365,17 @@ COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
 			const compat_sigset_t __user *, sigmask,
 			compat_size_t, sigsetsize)
 {
-	int error, milliseconds;
+	int error;
+	struct timespec64 to, *to_ptr = NULL;
 	compat_sigset_t csigmask;
 	sigset_t ksigmask, sigsaved;
 
-	error = epoll_pwait2_timeout(timeout, &milliseconds);
-	if (error)
-		return error;
+	if (timeout) {
+		error = epoll_pwait2_timeout(timeout, &to);
+		if (error)
+			return error;
+		to_ptr = &to;
+	}
 	if (sigmask) {
 		if (sigsetsize != sizeof(compat_sigset_t))
 			return -EINVAL;
@@ -2376,7 +2386,7 @@ COMPAT_SYSCALL_DEFINE6(epoll_pwait2, int, epfd,
 		set_current_blocked(&ksigmask);
 	}
 
-	error = sys_epoll_wait(epfd, events, maxevents, milliseconds);
+	error = do_epoll_wait(epfd, events, maxevents, to_ptr);
 	if (sigmask) {
 		if (error == -EINTR) {
 			memcpy(&current->saved_sigmask, &sigsaved, sizeof(sigsaved));
